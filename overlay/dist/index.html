@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NeoDashboard Overlay</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { background: transparent !important; overflow: hidden; font-family: system-ui, sans-serif; }
+    #three-canvas { width: 100vw; height: 100vh; display: block; position: fixed; top: 0; left: 0; z-index: 1; }
+
+    #cam-preview { display: none; }
+
+    #hud {
+      position: fixed; top: 8px; left: 8px;
+      color: rgba(255,255,255,0.7); font-size: 11px; z-index: 10;
+    }
+
+    #loading {
+      position: fixed; inset: 0; display: flex;
+      align-items: center; justify-content: center;
+      background: rgba(0,0,0,0.5); color: #fff; font-size: 16px;
+      z-index: 100; backdrop-filter: blur(8px);
+    }
+    #loading.hidden { display: none; }
+  </style>
+</head>
+<body>
+
+<div id="loading">Loading hand tracking...</div>
+<div id="hud"><span id="hud-gesture">idle</span></div>
+<canvas id="three-canvas"></canvas>
+<video id="cam-preview" autoplay playsinline></video>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ─── TAURI IPC (direct postMessage, no npm needed) ──────────────
+function tauriInvoke(cmd, args = {}) {
+  const ipc = window.__TAURI_INTERNALS__ || (window.__TAURI__ && window.__TAURI__.core);
+  if (!ipc) return Promise.reject('No Tauri runtime');
+
+  // Race against a 3s timeout so nothing hangs forever
+  return Promise.race([
+    ipc.invoke(cmd, args),
+    new Promise((_, reject) => setTimeout(() => reject('timeout'), 3000))
+  ]);
+}
+
+function activateApp(name) {
+  // Fire and forget — never await, never block
+  tauriInvoke('activate_app', { name }).catch(() => {});
+}
+
+async function getRunningApps() {
+  try {
+    return await tauriInvoke('get_running_apps');
+  } catch (e) {
+    console.log('get_running_apps fallback:', e);
+    return [
+      { name: 'Notepad' }, { name: 'Explorer' }, { name: 'Code' },
+      { name: 'Chrome' }, { name: 'Terminal' },
+    ];
+  }
+}
+
+async function setClickThrough(ignore) {
+  try {
+    await tauriInvoke('set_click_through', { ignore });
+  } catch (e) {
+    console.log('set_click_through fallback:', e);
+  }
+}
+
+// ─── CONFIG ──────────────────────────────────────────────────────
+const POINT_DWELL_FRAMES = 30;
+const GATE_HOLD_FRAMES = 5;
+const CUBE_Y = 0;
+const CUBE_Z = 0;
+
+let visible = true;
+
+// App colors — cycle through these
+const COLORS = [0x4488ff, 0xffcc22, 0xff4466, 0x44ff88, 0xaa44ff, 0x22ddff, 0xff8844, 0x88ff44, 0xff44aa, 0x44ffdd];
+
+// ─── THREE.JS ───────────────────────────────────────────────────
+const canvas = document.getElementById('three-canvas');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setClearColor(0x000000, 0);
+
+const scene = new THREE.Scene();
+
+// Orthographic camera — maps directly to screen, no perspective distortion
+const frustumHeight = 5;
+const aspect = window.innerWidth / window.innerHeight;
+const frustumWidth = frustumHeight * aspect;
+const camera = new THREE.OrthographicCamera(
+  -frustumWidth / 2, frustumWidth / 2,
+  frustumHeight / 2, -frustumHeight / 2,
+  0.1, 100
+);
+camera.position.set(0, 0, 5);
+camera.lookAt(0, 0, 0);
+
+scene.add(new THREE.AmbientLight(0x556688, 1.5));
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+dirLight.position.set(2, 5, 4);
+scene.add(dirLight);
+
+// ─── DYNAMIC APP CUBES ─────────────────────────────────────────
+let apps = [];
+let cubes = [];
+
+function clearCubes() {
+  cubes.forEach(c => scene.remove(c.group));
+  cubes = [];
+}
+
+function buildCubes(appList) {
+  clearCubes();
+  apps = appList;
+
+  const count = apps.length;
+  if (count === 0) return;
+
+  // Even spacing, centered on screen (x=0)
+  const sliceWidth = 3.5;  // fixed spacing between icons
+
+  apps.forEach((app, i) => {
+    const color = COLORS[i % COLORS.length];
+    // Scale icons down when there are many apps
+    const maxSize = 1.8;
+    const size = Math.min(maxSize, sliceWidth * 0.7);
+
+    // App icon: use real icon if available, fallback to letter
+    const geo = new THREE.PlaneGeometry(size, size);
+    let mat;
+
+    if (app.icon) {
+      // Real app icon from base64 PNG
+      const img = new Image();
+      img.src = 'data:image/png;base64,' + app.icon;
+      const iconTex = new THREE.Texture(img);
+      iconTex.colorSpace = THREE.SRGBColorSpace;
+      img.onload = () => { iconTex.needsUpdate = true; };
+      mat = new THREE.MeshBasicMaterial({ map: iconTex, transparent: true });
+    } else {
+      // Fallback: colored square with letter
+      const iconCanvas = document.createElement('canvas');
+      iconCanvas.width = 256; iconCanvas.height = 256;
+      const ictx = iconCanvas.getContext('2d');
+      ictx.fillStyle = '#' + color.toString(16).padStart(6, '0');
+      ictx.beginPath(); ictx.roundRect(8, 8, 240, 240, 40); ictx.fill();
+      const grad = ictx.createLinearGradient(0, 0, 0, 256);
+      grad.addColorStop(0, 'rgba(255,255,255,0.25)');
+      grad.addColorStop(1, 'rgba(0,0,0,0.15)');
+      ictx.fillStyle = grad;
+      ictx.beginPath(); ictx.roundRect(8, 8, 240, 240, 40); ictx.fill();
+      ictx.fillStyle = '#fff';
+      ictx.font = 'bold 120px system-ui';
+      ictx.textAlign = 'center';
+      ictx.textBaseline = 'middle';
+      ictx.fillText(app.name.length <= 3 ? app.name : app.name.charAt(0), 128, 128);
+      const iconTex = new THREE.CanvasTexture(iconCanvas);
+      iconTex.colorSpace = THREE.SRGBColorSpace;
+      mat = new THREE.MeshBasicMaterial({ map: iconTex, transparent: true });
+    }
+    const cube = new THREE.Mesh(geo, mat);
+
+    // Highlight ring (slightly larger plane behind)
+    const wireMat = new THREE.MeshBasicMaterial({
+      color: color, transparent: true, opacity: 0.0,
+    });
+    const wire = new THREE.Mesh(
+      new THREE.PlaneGeometry(size + 0.12, size + 0.12),
+      wireMat
+    );
+    wire.position.z = -0.01;
+
+    // Label below
+    const labelCanvas = document.createElement('canvas');
+    labelCanvas.width = 256; labelCanvas.height = 40;
+    const ctx = labelCanvas.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 18px system-ui';
+    ctx.textAlign = 'center';
+    ctx.fillText(app.name, 128, 28);
+    const labelTex = new THREE.CanvasTexture(labelCanvas);
+    const label = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.0, 0.2),
+      new THREE.MeshBasicMaterial({ map: labelTex, transparent: true })
+    );
+    label.position.y = -(size / 2 + 0.18);
+
+    const totalWidth = (count - 1) * sliceWidth;
+    const posX = -totalWidth / 2 + i * sliceWidth;
+    const group = new THREE.Group();
+    group.add(cube);
+    group.add(wire);
+    group.add(label);
+    group.position.set(posX, CUBE_Y, CUBE_Z);
+    group.visible = visible;
+
+    scene.add(group);
+    cubes.push({ group, cube, wire, wireMat, app, originalPos: [posX, CUBE_Y, CUBE_Z] });
+  });
+}
+
+// Refresh running apps periodically — skip if already refreshing
+let refreshing = false;
+async function refreshApps() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const appList = await getRunningApps();
+    const newNames = appList.map(a => a.name).join(',');
+    const oldNames = apps.map(a => a.name).join(',');
+    if (newNames !== oldNames) {
+      buildCubes(appList);
+    }
+  } catch (e) {}
+  refreshing = false;
+}
+
+// Initial load + refresh every 5 seconds
+refreshApps();
+setInterval(refreshApps, 5000);
+
+// ─── STATE ──────────────────────────────────────────────────────
+const gestureEl = document.getElementById('hud-gesture');
+
+const state = {
+  highlightedIndex: -1,
+  dwellIndex: -1,
+  dwellFrames: 0,
+  openHandFrames: 0,
+  noHandFrames: 0,
+  lastLaunch: 0,
+};
+
+function resetDwell() {
+  if (state.dwellIndex >= 0 && state.dwellIndex < cubes.length) {
+    cubes[state.dwellIndex].group.scale.set(1, 1, 1);
+    cubes[state.dwellIndex].wireMat.opacity = 0.0;
+  }
+  state.dwellIndex = -1;
+  state.dwellFrames = 0;
+  state.highlightedIndex = -1;
+  state.launched = false;
+  unhighlightAll();
+}
+
+function showCubes() {
+  visible = true;
+  cubes.forEach(c => c.group.visible = true);
+}
+
+function hideCubes() {
+  visible = false;
+  cubes.forEach(c => c.group.visible = false);
+  resetDwell();
+}
+
+// ─── HAND HELPERS ───────────────────────────────────────────────
+function isOpenHand(landmarks) {
+  const wrist = landmarks[0];
+  const tips = [8, 12, 16, 20];
+  const pips = [6, 10, 14, 18];
+  let extended = 0;
+  for (let i = 0; i < tips.length; i++) {
+    const tipD = Math.hypot(landmarks[tips[i]].x - wrist.x, landmarks[tips[i]].y - wrist.y);
+    const pipD = Math.hypot(landmarks[pips[i]].x - wrist.x, landmarks[pips[i]].y - wrist.y);
+    if (tipD > pipD) extended++;
+  }
+  return extended >= 3;
+}
+
+function isPointing(landmarks) {
+  const wrist = landmarks[0];
+  const tips = [8, 12, 16, 20];
+  const pips = [6, 10, 14, 18];
+  const extended = [];
+  for (let i = 0; i < tips.length; i++) {
+    const tipD = Math.hypot(landmarks[tips[i]].x - wrist.x, landmarks[tips[i]].y - wrist.y);
+    const pipD = Math.hypot(landmarks[pips[i]].x - wrist.x, landmarks[pips[i]].y - wrist.y);
+    extended.push(tipD > pipD);
+  }
+  return extended[0] && (extended.slice(1).filter(e => !e).length >= 2);
+}
+
+// ─── MEDIAPIPE HANDS ────────────────────────────────────────────
+const hands = new Hands({
+  locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`,
+});
+hands.setOptions({
+  maxNumHands: 1,
+  modelComplexity: 0,
+  minDetectionConfidence: 0.8,
+  minTrackingConfidence: 0.7,
+});
+
+let lastRaiseTime = 0;
+let lastLaunchTime = 0;
+
+hands.onResults((results) => {
+  const handCount = results.multiHandLandmarks?.length || 0;
+
+  if (handCount === 0) {
+    resetDwell();
+    // Hide cubes after a short delay of no hands
+    state.noHandFrames = (state.noHandFrames || 0) + 1;
+    if (state.noHandFrames > 15 && visible) {
+      hideCubes();
+    }
+    gestureEl.textContent = 'idle';
+    return;
+  }
+  state.noHandFrames = 0;
+
+  const now = Date.now();
+  const lm = results.multiHandLandmarks[0];
+  const open = isOpenHand(lm);
+  const pointing = isPointing(lm);
+
+  // Only open hand can show icons (not fist, not pointing)
+  if (!visible && open && !pointing) {
+    showCubes();
+    if (now - lastRaiseTime > 1000) {
+      tauriInvoke('raise_overlay').catch(() => {});
+      lastRaiseTime = now;
+    }
+    gestureEl.textContent = 'open hand — icons shown';
+    return;
+  }
+
+  // If not visible, ignore everything until open hand
+  if (!visible) {
+    gestureEl.textContent = 'show open hand to activate';
+    return;
+  }
+
+  // Raise overlay periodically while visible
+  if (now - lastRaiseTime > 1000) {
+    tauriInvoke('raise_overlay').catch(() => {});
+    lastRaiseTime = now;
+  }
+
+  if (!pointing || apps.length === 0) {
+    resetDwell();
+    gestureEl.textContent = open ? 'open hand' : 'no point';
+    return;
+  }
+
+  // ── POINTING → DWELL TO ACTIVATE ──────────────────────────────
+  const tipX = 1 - lm[8].x;
+  // Clamp tipX away from edges to prevent flickering at boundaries
+  const clampedTipX = Math.max(0.02, Math.min(0.98, tipX));
+  const sliceIndex = Math.min(apps.length - 1, Math.floor(clampedTipX * apps.length));
+
+  // Only switch zone if we've moved far enough (hysteresis)
+  const sliceCenter = (sliceIndex + 0.5) / apps.length;
+  const distFromCenter = Math.abs(clampedTipX - sliceCenter);
+  const halfSlice = 0.5 / apps.length;
+  // If already dwelling, stay unless finger is clearly in a different zone
+  if (state.dwellIndex >= 0 && sliceIndex !== state.dwellIndex && distFromCenter > halfSlice * 0.7) {
+    // Moved to a clearly different zone
+  } else if (state.dwellIndex >= 0 && sliceIndex !== state.dwellIndex) {
+    // On the boundary — keep current zone, don't flicker
+    const keepIndex = state.dwellIndex;
+    if (keepIndex !== state.highlightedIndex) {
+      unhighlightAll();
+      if (keepIndex >= 0 && keepIndex < cubes.length) highlightCube(keepIndex);
+      state.highlightedIndex = keepIndex;
+    }
+    // Continue dwelling on current zone
+    state.dwellFrames++;
+    if (state.dwellFrames < POINT_DWELL_FRAMES) {
+      const progress = Math.min(100, (state.dwellFrames / POINT_DWELL_FRAMES) * 100);
+      gestureEl.textContent = `${apps[keepIndex].name} (${progress.toFixed(0)}%)`;
+    }
+    return;
+  }
+
+  if (sliceIndex !== state.highlightedIndex) {
+    unhighlightAll();
+    if (sliceIndex >= 0 && sliceIndex < cubes.length) highlightCube(sliceIndex);
+    state.highlightedIndex = sliceIndex;
+  }
+
+  if (sliceIndex === state.dwellIndex) {
+    state.dwellFrames++;
+    const progress = Math.min(100, (state.dwellFrames / POINT_DWELL_FRAMES) * 100);
+    gestureEl.textContent = `${apps[sliceIndex].name} (${progress.toFixed(0)}%)`;
+
+    if (sliceIndex < cubes.length) {
+      const c = cubes[sliceIndex];
+      const s = 1 + 0.3 * (state.dwellFrames / POINT_DWELL_FRAMES);
+      c.group.scale.set(s, s, s);
+      c.wireMat.opacity = 0.3 + 0.7 * (state.dwellFrames / POINT_DWELL_FRAMES);
+    }
+
+    if (state.dwellFrames >= POINT_DWELL_FRAMES && !state.launched) {
+      // Launch the app and hide cubes — only once, with cooldown
+      const now2 = Date.now();
+      if (now2 - state.lastLaunch < 1500) return;  // 1.5s cooldown between launches
+      state.launched = true;
+      state.lastLaunch = now2;
+      const appName = apps[sliceIndex].name;
+      hideCubes();
+      gestureEl.textContent = `launched ${appName}`;
+      activateApp(appName);
+      return;
+    }
+  } else {
+    // Changed zone
+    resetDwell();
+    state.dwellIndex = sliceIndex;
+    state.dwellFrames = 0;
+    if (sliceIndex >= 0 && sliceIndex < cubes.length) highlightCube(sliceIndex);
+    state.highlightedIndex = sliceIndex;
+    gestureEl.textContent = `pointing ${apps[sliceIndex].name}`;
+  }
+});
+
+function highlightCube(index) {
+  if (index >= cubes.length) return;
+  cubes[index].wireMat.opacity = 0.6;
+  cubes[index].group.scale.set(1.12, 1.12, 1.12);
+}
+
+function unhighlightAll() {
+  cubes.forEach(c => {
+    c.wireMat.opacity = 0.0;
+    c.group.scale.set(1, 1, 1);
+  });
+}
+
+// ─── ANIMATION ──────────────────────────────────────────────────
+const clock = new THREE.Clock();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const t = clock.getElapsedTime();
+
+  cubes.forEach((c, i) => {
+    if (!c.group.visible) return;
+    const [ox, oy, oz] = c.originalPos;
+    if (i !== state.dwellIndex) {
+      c.group.position.y = oy + Math.sin(t * 0.5 + i * 1.5) * 0.04;
+    }
+  });
+
+  renderer.render(scene, camera);
+}
+
+// ─── RESIZE ─────────────────────────────────────────────────────
+window.addEventListener('resize', () => {
+  const newAspect = window.innerWidth / window.innerHeight;
+  const newWidth = frustumHeight * newAspect;
+  camera.left = -newWidth / 2;
+  camera.right = newWidth / 2;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  buildCubes(apps);
+});
+
+// ─── KEYBOARD FALLBACK ─────────────────────────────────────────
+window.addEventListener('keydown', (e) => {
+  const num = parseInt(e.key);
+  if (num >= 1 && num <= apps.length) {
+    activateApp(apps[num - 1].name);
+  }
+});
+
+// ─── CAMERA ─────────────────────────────────────────────────────
+const videoElement = document.getElementById('cam-preview');
+
+async function startCamera() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: 640, height: 480, facingMode: 'user' },
+    });
+    videoElement.srcObject = stream;
+    await videoElement.play();
+
+    async function processFrame() {
+      if (videoElement.readyState >= 2) {
+        await hands.send({ image: videoElement });
+      }
+      requestAnimationFrame(processFrame);
+    }
+
+    document.getElementById('loading').classList.add('hidden');
+    setClickThrough(true);
+    processFrame();
+  } catch (err) {
+    document.getElementById('loading').textContent = 'Camera error: ' + err.message;
+  }
+}
+
+animate();
+startCamera();
+</script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+node_modules/
+overlay/src-tauri/target/
+overlay/src-tauri/gen/
+overlay/src-tauri/Cargo.lock
+overlay/package-lock.json
+*.exe
+*.msi
+*.nsis
+dist-tauri/

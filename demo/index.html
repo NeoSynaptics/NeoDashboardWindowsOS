@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NeoDashboard — 3D Spatial Apps</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #000; overflow: hidden; font-family: system-ui, sans-serif; }
+    #three-canvas { width: 100vw; height: 100vh; display: block; }
+
+    /* Gate overlay — shown before 3D activates */
+    #gate {
+      position: fixed; inset: 0;
+      display: flex; flex-direction: column;
+      align-items: center; justify-content: center;
+      background: #000; z-index: 60;
+      transition: opacity 0.5s;
+    }
+    #gate.hidden { opacity: 0; pointer-events: none; }
+    #gate h1 { color: #aaf; font-size: 28px; margin-bottom: 16px; }
+    #gate p { color: #667; font-size: 16px; }
+    #gate-progress {
+      width: 200px; height: 6px; background: #222; border-radius: 3px;
+      margin-top: 20px; overflow: hidden;
+    }
+    #gate-bar {
+      height: 100%; width: 0%; background: #4488ff;
+      border-radius: 3px; transition: width 0.1s;
+    }
+
+    /* Fullscreen app overlay */
+    #fullscreen-app {
+      position: fixed; inset: 0;
+      display: none; align-items: center; justify-content: center;
+      background: #000; z-index: 50;
+    }
+    #fullscreen-app img {
+      width: 100vw; height: 100vh; object-fit: contain;
+    }
+    #fullscreen-app.active { display: flex; }
+    #fullscreen-label {
+      position: fixed; top: 20px; left: 50%; transform: translateX(-50%);
+      color: rgba(255,255,255,0.5); font-size: 14px; z-index: 51; display: none;
+    }
+    #fullscreen-app.active ~ #fullscreen-label { display: block; }
+
+    /* Camera preview */
+    #cam-preview {
+      position: fixed; bottom: 16px; right: 16px;
+      width: 180px; border-radius: 12px;
+      border: 2px solid rgba(255,255,255,0.15);
+      transform: scaleX(-1); z-index: 10;
+    }
+
+    /* HUD */
+    #hud {
+      position: fixed; top: 16px; left: 16px;
+      color: #fff; font-size: 13px; line-height: 1.6;
+      background: rgba(0,0,0,0.6); padding: 12px 16px;
+      border-radius: 10px; z-index: 10;
+      backdrop-filter: blur(8px);
+      display: none;
+    }
+    #hud.show { display: block; }
+    #hud .label { color: #888; }
+    #hud .val { color: #4f4; }
+    #hud h3 { margin-bottom: 6px; font-size: 15px; color: #aaf; }
+
+    /* Loading */
+    #loading {
+      position: fixed; inset: 0; display: flex;
+      align-items: center; justify-content: center;
+      background: #000; color: #fff; font-size: 18px; z-index: 100;
+    }
+    #loading.hidden { display: none; }
+  </style>
+</head>
+<body>
+
+<div id="loading">Loading hand tracking + 3D scene...</div>
+
+<div id="gate">
+  <h1>NeoDashboard</h1>
+  <p>Show open hand to enter 3D space</p>
+  <div id="gate-progress"><div id="gate-bar"></div></div>
+</div>
+
+<div id="hud">
+  <h3>NeoDashboard</h3>
+  <div><span class="label">Gesture:</span> <span id="hud-gesture" class="val">idle</span></div>
+  <div><span class="label">Nearest:</span> <span id="hud-nearest" class="val">—</span></div>
+  <div style="margin-top:8px; color:#555; font-size:11px;">
+    Point at app → hold to launch<br>
+    Open hand → open/reopen 3D<br>
+    Hands off screen → close 3D
+  </div>
+</div>
+
+<canvas id="three-canvas"></canvas>
+<div id="fullscreen-app"></div>
+<div id="fullscreen-label">Open hand → back to 3D</div>
+<video id="cam-preview" autoplay playsinline></video>
+
+<!-- Three.js -->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+
+<!-- MediaPipe -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ─── CONFIG ──────────────────────────────────────────────────────
+const PINCH_THRESHOLD = 0.06;
+const EDGE_THRESHOLD = 0.08;   // how close to screen edge to count as "dragged off"
+const GATE_HOLD_FRAMES = 5;    // near-instant activation
+
+// ─── MODES ──────────────────────────────────────────────────────
+const MODE = { GATE: 'GATE', SPACE: 'SPACE', FULLSCREEN: 'FULLSCREEN' };
+let mode = MODE.GATE;
+
+// ─── APP DATA ────────────────────────────────────────────────────
+// Vertical slices — 4 columns side by side
+const SLICE_SPREAD = 3.0;
+const CUBE_Y = 3.5;
+const CUBE_Z = -6;
+const apps = [
+  { name: 'Calendar', src: 'screenshots/Calendar.png',        color: 0xff4466 },
+  { name: 'Safari',   src: 'screenshots/Safari.png',          color: 0x4488ff },
+  { name: 'Settings', src: 'screenshots/System_Settings.png', color: 0x44ff88 },
+  { name: 'Notes',    src: 'screenshots/Notes.png',           color: 0xffcc22 },
+];
+apps.forEach((app, i) => {
+  const totalWidth = (apps.length - 1) * SLICE_SPREAD;
+  app.pos = [-totalWidth / 2 + i * SLICE_SPREAD, CUBE_Y, CUBE_Z];
+});
+
+// ─── THREE.JS SCENE ─────────────────────────────────────────────
+const canvas = document.getElementById('three-canvas');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x060612);
+
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(0, 2, 0);
+camera.lookAt(0, 3, -6);
+
+// Lights
+scene.add(new THREE.AmbientLight(0x334466, 1.2));
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+dirLight.position.set(2, 8, 4);
+scene.add(dirLight);
+
+// Particle field
+const starGeo = new THREE.BufferGeometry();
+const starCount = 300;
+const starPos = new Float32Array(starCount * 3);
+for (let i = 0; i < starCount; i++) {
+  starPos[i * 3] = (Math.random() - 0.5) * 20;
+  starPos[i * 3 + 1] = Math.random() * 8;
+  starPos[i * 3 + 2] = -Math.random() * 15 - 2;
+}
+starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+scene.add(new THREE.Points(starGeo,
+  new THREE.PointsMaterial({ color: 0x334466, size: 0.04, transparent: true, opacity: 0.6 })));
+
+// ─── APP CUBES IN 3D ───────────────────────────────────────────
+const cubes = [];
+const raycaster = new THREE.Raycaster();
+const txLoader = new THREE.TextureLoader();
+
+apps.forEach((app, i) => {
+  const size = 1.0;
+  const geo = new THREE.BoxGeometry(size, size, size);
+
+  // Load texture for one face, color for the rest
+  const tex = txLoader.load(app.src);
+  tex.colorSpace = THREE.SRGBColorSpace;
+
+  const colorMat = new THREE.MeshStandardMaterial({
+    color: app.color, roughness: 0.3, metalness: 0.6,
+  });
+  const screenMat = new THREE.MeshStandardMaterial({
+    map: tex, roughness: 0.3, metalness: 0.1,
+    emissive: 0xffffff, emissiveMap: tex, emissiveIntensity: 0.15,
+  });
+
+  // 6 faces: right, left, top, bottom, front (screen), back
+  const materials = [colorMat, colorMat, colorMat, colorMat, screenMat, colorMat];
+  const cube = new THREE.Mesh(geo, materials);
+
+  // Wireframe outline
+  const wireGeo = new THREE.BoxGeometry(size + 0.04, size + 0.04, size + 0.04);
+  const wireMat = new THREE.MeshBasicMaterial({
+    color: app.color, wireframe: true, transparent: true, opacity: 0.3,
+  });
+  const wire = new THREE.Mesh(wireGeo, wireMat);
+
+  // Label
+  const labelCanvas = document.createElement('canvas');
+  labelCanvas.width = 256; labelCanvas.height = 48;
+  const ctx = labelCanvas.getContext('2d');
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.roundRect(0, 0, 256, 48, 8); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 22px system-ui';
+  ctx.textAlign = 'center';
+  ctx.fillText(app.name, 128, 32);
+  const labelTex = new THREE.CanvasTexture(labelCanvas);
+  const label = new THREE.Mesh(
+    new THREE.PlaneGeometry(1.2, 0.24),
+    new THREE.MeshBasicMaterial({ map: labelTex, transparent: true })
+  );
+  label.position.y = -(size / 2 + 0.25);
+
+  const group = new THREE.Group();
+  group.add(cube);
+  group.add(wire);
+  group.add(label);
+  group.position.set(...app.pos);
+
+  scene.add(group);
+  cubes.push({ group, cube, wire, wireMat, app, originalPos: [...app.pos] });
+});
+
+// ─── STATE ──────────────────────────────────────────────────────
+const POINT_DWELL_FRAMES = 30;  // ~1s at 30fps
+
+const state = {
+  highlightedIndex: -1,
+  dwellIndex: -1,         // which zone finger is dwelling on
+  dwellFrames: 0,         // how many frames on same zone
+  fullscreenApp: null,
+  fingerScreenPos: new THREE.Vector2(),
+  fingerNormX: 0.5,
+  fingerNormY: 0.5,
+  bothHandsOpenFrames: 0,
+  noHandFrames: 0,
+};
+
+const gateEl = document.getElementById('gate');
+const gateBar = document.getElementById('gate-bar');
+const hudEl = document.getElementById('hud');
+const fullscreenEl = document.getElementById('fullscreen-app');
+const fullscreenLabel = document.getElementById('fullscreen-label');
+const gestureEl = document.getElementById('hud-gesture');
+const nearestEl = document.getElementById('hud-nearest');
+
+function enterSpace() {
+  mode = MODE.SPACE;
+  gateEl.classList.add('hidden');
+  hudEl.classList.add('show');
+  state.bothHandsOpenFrames = 0;
+}
+
+function exitSpace() {
+  mode = MODE.GATE;
+  gateEl.classList.remove('hidden');
+  hudEl.classList.remove('show');
+  state.bothHandsOpenFrames = 0;
+  unhighlightAll();
+}
+
+function launchApp(index) {
+  // Throw launches app AND closes 3D back to gate
+  const app = apps[index];
+  fullscreenEl.innerHTML = `<img src="${app.src}" />`;
+  fullscreenEl.classList.add('active');
+  fullscreenLabel.style.display = 'block';
+  state.fullscreenApp = index;
+  // Close 3D env — app stays on screen
+  mode = MODE.FULLSCREEN;
+  hudEl.classList.remove('show');
+  unhighlightAll();
+  gestureEl.textContent = `launched: ${app.name}`;
+}
+
+function exitFullscreen() {
+  // Both hands open from fullscreen → back to 3D space
+  mode = MODE.SPACE;
+  fullscreenEl.classList.remove('active');
+  fullscreenLabel.style.display = 'none';
+  state.fullscreenApp = null;
+  hudEl.classList.add('show');
+  gestureEl.textContent = 'back to 3D';
+}
+
+// ─── HAND HELPERS ───────────────────────────────────────────────
+function isOpenHand(landmarks) {
+  const wrist = landmarks[0];
+  const tips = [8, 12, 16, 20];
+  const pips = [6, 10, 14, 18];
+  let extended = 0;
+  for (let i = 0; i < tips.length; i++) {
+    const tipD = Math.hypot(landmarks[tips[i]].x - wrist.x, landmarks[tips[i]].y - wrist.y);
+    const pipD = Math.hypot(landmarks[pips[i]].x - wrist.x, landmarks[pips[i]].y - wrist.y);
+    if (tipD > pipD) extended++;
+  }
+  return extended >= 3;
+}
+
+function isFist(landmarks) {
+  const wrist = landmarks[0];
+  const tips = [8, 12, 16, 20];
+  const pips = [6, 10, 14, 18];
+  let extended = 0;
+  for (let i = 0; i < tips.length; i++) {
+    const tipD = Math.hypot(landmarks[tips[i]].x - wrist.x, landmarks[tips[i]].y - wrist.y);
+    const pipD = Math.hypot(landmarks[pips[i]].x - wrist.x, landmarks[pips[i]].y - wrist.y);
+    if (tipD > pipD) extended++;
+  }
+  return extended <= 1;
+}
+
+function getPinchDist(landmarks) {
+  const thumb = landmarks[4];
+  const index = landmarks[8];
+  return Math.hypot(thumb.x - index.x, thumb.y - index.y);
+}
+
+function isPointing(landmarks) {
+  // Index finger extended, other fingers curled
+  const wrist = landmarks[0];
+  const tips = [8, 12, 16, 20];
+  const pips = [6, 10, 14, 18];
+  const extended = [];
+  for (let i = 0; i < tips.length; i++) {
+    const tipD = Math.hypot(landmarks[tips[i]].x - wrist.x, landmarks[tips[i]].y - wrist.y);
+    const pipD = Math.hypot(landmarks[pips[i]].x - wrist.x, landmarks[pips[i]].y - wrist.y);
+    extended.push(tipD > pipD);
+  }
+  // Index extended, at least 2 of the other 3 curled
+  return extended[0] && (extended.slice(1).filter(e => !e).length >= 2);
+}
+
+// ─── MEDIAPIPE HANDS ────────────────────────────────────────────
+const hands = new Hands({
+  locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`,
+});
+hands.setOptions({
+  maxNumHands: 2,
+  modelComplexity: 1,
+  minDetectionConfidence: 0.6,
+  minTrackingConfidence: 0.5,
+});
+
+hands.onResults((results) => {
+  const handCount = results.multiHandLandmarks?.length || 0;
+
+  // ── Detect gestures across all hands ──────────────────────────
+  let anyOpen = false;
+  let anyPointing = false;
+  let pointHand = null;
+
+  if (handCount >= 1) {
+    const h1 = results.multiHandLandmarks[0];
+    anyOpen = isOpenHand(h1);
+    if (isPointing(h1)) { anyPointing = true; pointHand = h1; }
+
+    if (handCount >= 2) {
+      const h2 = results.multiHandLandmarks[1];
+      anyOpen = anyOpen || isOpenHand(h2);
+      if (isPointing(h2)) { anyPointing = true; pointHand = h2; }
+    }
+  }
+
+  // ── OPEN HAND → OPEN 3D / EXIT FULLSCREEN ──────────────────────
+  if (anyOpen && !anyPointing) {
+    state.bothHandsOpenFrames++;
+    gateBar.style.width = Math.min(100, (state.bothHandsOpenFrames / GATE_HOLD_FRAMES) * 100) + '%';
+
+    if (state.bothHandsOpenFrames >= GATE_HOLD_FRAMES) {
+      if (mode === MODE.GATE) {
+        enterSpace();
+      } else if (mode === MODE.FULLSCREEN) {
+        // Both hands open from fullscreen → back to 3D space
+        exitFullscreen();
+      }
+      // Don't exit space with both hands — only no-hands does that
+      state.bothHandsOpenFrames = 0;
+    }
+    return;
+  }
+  state.bothHandsOpenFrames = 0;
+  if (mode === MODE.GATE) gateBar.style.width = '0%';
+
+  // ── GATE MODE: only two-hand gesture matters ──────────────────
+  if (mode === MODE.GATE) return;
+
+  // ── FULLSCREEN MODE: only two-hand open exits (handled above) ─
+  if (mode === MODE.FULLSCREEN) return;
+
+  // ── 3D SPACE MODE ─────────────────────────────────────────────
+
+  if (handCount === 0) {
+    state.noHandFrames++;
+    if (state.noHandFrames > 20) {
+      exitSpace();
+      state.noHandFrames = 0;
+    }
+    state.dwellIndex = -1;
+    state.dwellFrames = 0;
+    unhighlightAll();
+    gestureEl.textContent = 'closing...';
+    return;
+  }
+  state.noHandFrames = 0;
+
+  const lm = pointHand || results.multiHandLandmarks[0];
+
+  // If not pointing, just show open hand / idle
+  if (!anyPointing) {
+    state.dwellIndex = -1;
+    state.dwellFrames = 0;
+    unhighlightAll();
+    state.highlightedIndex = -1;
+    nearestEl.textContent = '—';
+    gestureEl.textContent = anyOpen ? 'open hand' : 'idle';
+    return;
+  }
+
+  // Index fingertip position
+  const rawX = lm[8].x;
+  const tipX = 1 - rawX;
+
+  // ── ZONE-BASED SELECTION ──────────────────────────────────────
+  const sliceIndex = Math.min(apps.length - 1, Math.floor(tipX * apps.length));
+  const pointedIndex = sliceIndex;
+
+  // Highlight
+  if (pointedIndex !== state.highlightedIndex) {
+    unhighlightAll();
+    if (pointedIndex >= 0) highlightCube(pointedIndex);
+    state.highlightedIndex = pointedIndex;
+  }
+  nearestEl.textContent = apps[pointedIndex].name;
+
+  // ── DWELL TO LAUNCH ───────────────────────────────────────────
+  if (pointedIndex === state.dwellIndex) {
+    state.dwellFrames++;
+    const progress = Math.min(100, (state.dwellFrames / POINT_DWELL_FRAMES) * 100);
+    gestureEl.textContent = `pointing ${apps[pointedIndex].name} (${progress.toFixed(0)}%)`;
+
+    // Scale cube up as dwell progresses
+    const c = cubes[pointedIndex];
+    const s = 1 + 0.3 * (state.dwellFrames / POINT_DWELL_FRAMES);
+    c.group.scale.set(s, s, s);
+    c.wireMat.opacity = 0.3 + 0.7 * (state.dwellFrames / POINT_DWELL_FRAMES);
+
+    if (state.dwellFrames >= POINT_DWELL_FRAMES) {
+      // Launch!
+      launchApp(pointedIndex);
+      c.group.scale.set(1, 1, 1);
+      c.wireMat.opacity = 0.3;
+      state.dwellIndex = -1;
+      state.dwellFrames = 0;
+      return;
+    }
+  } else {
+    // Moved to different zone — reset dwell, snap previous back
+    if (state.dwellIndex >= 0) {
+      const prev = cubes[state.dwellIndex];
+      prev.group.scale.set(1, 1, 1);
+      prev.wireMat.opacity = 0.3;
+    }
+    state.dwellIndex = pointedIndex;
+    state.dwellFrames = 0;
+    gestureEl.textContent = `pointing ${apps[pointedIndex].name}`;
+  }
+});
+
+// ─── HIGHLIGHT / UNHIGHLIGHT ────────────────────────────────────
+function highlightCube(index) {
+  const c = cubes[index];
+  c.wireMat.opacity = 0.8;
+  c.group.scale.set(1.15, 1.15, 1.15);
+}
+
+function unhighlightAll() {
+  cubes.forEach(c => {
+    c.wireMat.opacity = 0.3;
+    c.group.scale.set(1, 1, 1);
+  });
+}
+
+// ─── ANIMATION LOOP ─────────────────────────────────────────────
+const clock = new THREE.Clock();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const t = clock.getElapsedTime();
+
+  cubes.forEach((c, i) => {
+    const [ox, oy, oz] = c.originalPos;
+    c.group.position.y = oy + Math.sin(t * 0.4 + i * 1.5) * 0.15;
+    c.group.position.x = ox + Math.sin(t * 0.3 + i * 2) * 0.08;
+    // Slow rotation
+    c.cube.rotation.y = t * 0.2 + i * 0.8;
+    c.cube.rotation.x = Math.sin(t * 0.15 + i) * 0.1;
+  });
+
+  renderer.render(scene, camera);
+}
+
+// ─── RESIZE ─────────────────────────────────────────────────────
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ─── KEYBOARD FALLBACK ─────────────────────────────────────────
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') {
+    if (mode === MODE.GATE) enterSpace();
+    else if (mode === MODE.SPACE) exitSpace();
+  }
+  if (e.code === 'Escape' && mode === MODE.FULLSCREEN) exitFullscreen();
+  const num = parseInt(e.key);
+  if (num >= 1 && num <= apps.length && mode === MODE.SPACE) launchApp(num - 1);
+});
+
+// ─── CAMERA SETUP ───────────────────────────────────────────────
+const videoElement = document.getElementById('cam-preview');
+
+async function startCamera() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: 640, height: 480, facingMode: 'user' },
+    });
+    videoElement.srcObject = stream;
+    await videoElement.play();
+
+    async function processFrame() {
+      if (videoElement.readyState >= 2) {
+        await hands.send({ image: videoElement });
+      }
+      requestAnimationFrame(processFrame);
+    }
+
+    document.getElementById('loading').classList.add('hidden');
+    processFrame();
+  } catch (err) {
+    document.getElementById('loading').textContent = 'Camera error: ' + err.message;
+  }
+}
+
+// ─── START ──────────────────────────────────────────────────────
+animate();
+startCamera();
+</script>
+</body>
+</html>
